@@ -42,6 +42,7 @@ class ThinkingState:
     last_decision: str = ""
     turns: int = 0
     history: list[str] = field(default_factory=list)
+    consecutive_continues: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +58,7 @@ class ThinkingState:
             "last_decision": self.last_decision,
             "turns": self.turns,
             "history": list(self.history),
+            "consecutive_continues": self.consecutive_continues,
         }
 
     @classmethod
@@ -76,6 +78,7 @@ class ThinkingState:
             last_decision=str(data.get("last_decision", "")),
             turns=int(data.get("turns", 0) or 0),
             history=[str(x) for x in data.get("history", []) if str(x).strip()],
+            consecutive_continues=int(data.get("consecutive_continues", 0) or 0),
         )
 
 

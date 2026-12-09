@@ -290,6 +290,82 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=7,
+        name="memory_provenance_validity_history",
+        statements=(
+            # 时间有效性分类：SHORT_TERM / LONG_TERM / STABLE_FACT / TEMPORARY /
+            # UNCONFIRMED。历史数据留空，迁移时按 type/source_type 补全。
+            "ALTER TABLE memories ADD COLUMN validity TEXT NOT NULL DEFAULT ''",
+            # 可追溯引用：原始消息/证据文本。
+            "ALTER TABLE memories ADD COLUMN original_text TEXT NOT NULL DEFAULT ''",
+            # 是否为用户明确陈述 / 是否为 AI 自主推测。二者并列，可直接判断来源。
+            "ALTER TABLE memories ADD COLUMN is_user_stated INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE memories ADD COLUMN is_inference INTEGER NOT NULL DEFAULT 0",
+            # 迁移时补全旧数据：推测型记忆都算推测。
+            "UPDATE memories SET is_inference = 1 "
+            "WHERE type IN ('INFERENCE', 'THOUGHT') "
+            "   OR source_type IN ('THOUGHT', 'CONSOLIDATION', 'DIARY')",
+            "UPDATE memories SET is_user_stated = 1 "
+            "WHERE source_type = 'USER_MESSAGE'",
+            "UPDATE memories SET validity = 'UNCONFIRMED' "
+            "WHERE is_inference = 1 AND validity = ''",
+            "UPDATE memories SET validity = 'STABLE_FACT' "
+            "WHERE type = 'FACT' AND validity = ''",
+            "UPDATE memories SET validity = 'LONG_TERM' "
+            "WHERE type IN ('PREFERENCE', 'RELATIONSHIP', 'TOPIC', 'SUMMARY_MEMORY') "
+            "  AND validity = ''",
+            "UPDATE memories SET validity = 'TEMPORARY' "
+            "WHERE type IN ('EVENT', 'EPISODIC_MEMORY') AND validity = ''",
+            """
+            CREATE TABLE IF NOT EXISTS memory_history (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id      TEXT    NOT NULL,
+                action         TEXT    NOT NULL,
+                old_content    TEXT    NOT NULL DEFAULT '',
+                new_content    TEXT    NOT NULL DEFAULT '',
+                reason         TEXT    NOT NULL DEFAULT '',
+                changed_fields TEXT    NOT NULL DEFAULT '[]',
+                created_at     TEXT    NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_memory_history_memory
+                ON memory_history (memory_id, id)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS memory_conflicts (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                left_id     TEXT    NOT NULL,
+                right_id    TEXT    NOT NULL,
+                status      TEXT    NOT NULL DEFAULT 'OPEN'
+                    CHECK (status IN ('OPEN', 'RESOLVED', 'SUPERSEDED')),
+                resolved_by TEXT,
+                resolved_at TEXT,
+                resolution  TEXT,
+                created_at  TEXT    NOT NULL,
+                UNIQUE (left_id, right_id)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_memory_conflicts_status
+                ON memory_conflicts (status, id)
+            """,
+        ),
+    ),
+    Migration(
+        version=8,
+        name="memory_user_isolation",
+        statements=(
+            # 任务书 六.6：不同用户的记忆不混淆。单用户部署时该列为空字符串，
+            # 检索按 user_id 过滤（见 MemoryStore），兼容旧数据。
+            "ALTER TABLE memories ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX IF NOT EXISTS idx_memories_user
+                ON memories (user_id, status, updated_at)
+            """,
+        ),
+    ),
     )
 
 LATEST_VERSION: int = max(m.version for m in MIGRATIONS)

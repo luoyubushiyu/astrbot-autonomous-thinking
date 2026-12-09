@@ -16,10 +16,10 @@ from .models import Thought, ThoughtStatus, utcnow
 from .repository import ThoughtRepository
 
 # 只遗忘"想过但没留住价值"的 Thought；NEW/QUEUED 还没被思考过，不参与。
+# WAITING 是"等待新信息"的合法结果（任务书 2.6），不算没价值，不参与遗忘。
 SWEEPABLE = (
     ThoughtStatus.INSIGHT_FOUND,
     ThoughtStatus.FOLLOW_UP,
-    ThoughtStatus.WAITING,
     ThoughtStatus.DRAWER,
 )
 

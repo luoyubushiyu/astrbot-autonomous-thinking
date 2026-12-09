@@ -420,6 +420,7 @@ class Agent:
                 conversation_id=conversation_id,
                 user_id=incoming.user_id,
                 content=incoming.content,
+                message_id=incoming.message_id,
             )
         except Exception:  # noqa: BLE001 - 记忆/想法失败不该拖垮回复
             logger.warning("摄取用户消息失败", exc_info=True)
@@ -539,6 +540,7 @@ class Agent:
             message_draft=intent.message,
             topic=topic,
             reason=think_reason(result),
+            emotion_drift=self._engine.emotion.drift(),
         )
         self._goto(AgentState.CONTACTING, "准备主动联系", conversation_id=intent.conversation_id)
         await self._persist_state()
@@ -1180,10 +1182,24 @@ class Agent:
     async def _persist_emotion(self) -> None:
         if not self._config.emotion.enabled:
             return
+        emotion = self._engine.emotion
         metadata = dict(self._machine.metadata)
-        metadata["emotion"] = self._engine.emotion.to_dict()
+        metadata["emotion"] = emotion.to_dict()
         self._machine.set_metadata(metadata)
         await self._persist_state()
+        # 任务书 3.2 / 5.1：情绪变化留痕，方便追溯为什么某次联系被发/拦。
+        await self._metric(
+            "emotion.snapshot",
+            1.0,
+            {
+                "loneliness": round(emotion.loneliness, 3),
+                "curiosity": round(emotion.curiosity, 3),
+                "interest": round(emotion.interest, 3),
+                "energy": round(emotion.energy, 3),
+                "mood": round(emotion.mood, 3),
+                "attachment": round(emotion.attachment, 3),
+            },
+        )
 
     async def _resume_silent_alarm(self) -> None:
         if self._machine.state is not AgentState.SILENT:
@@ -1299,6 +1315,55 @@ class Agent:
             "budget": self._budget.snapshot().to_dict(),
             "recent_states": list(self._recent_states)[-10:],
         }
+
+    async def debug_snapshot(self, *, limit: int = 20) -> dict[str, Any]:
+        """管理员调试快照（任务书 5.2）。
+
+        查看当前思考主题、待处理/已完成 Thought、记忆、情绪、联系历史等
+        内容级信息。仅供管理员本地诊断，不要自动发给普通用户。
+        """
+        thoughts = await self._safe(self._thoughts.list, limit=limit)
+        memories = await self._safe(self._memories.recent, limit=limit)
+        attempts = await self._safe(self._contact.attempts, limit=limit)
+        return {
+            "state": self._machine.state.value,
+            "conversation_id": self._machine.conversation_id,
+            "tick_index": self._tick_index,
+            "emotion": self._engine.emotion.to_dict(),
+            "thoughts": [
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "status": t.status.value,
+                    "next_check_at": (
+                        t.next_check_at.isoformat() if t.next_check_at else None
+                    ),
+                    "last_thought_at": (
+                        t.last_thought_at.isoformat() if t.last_thought_at else None
+                    ),
+                    "insight": t.insight,
+                }
+                for t in thoughts
+            ],
+            "memories": [
+                {
+                    "id": m.id,
+                    "type": m.type.value,
+                    "content": m.content,
+                    "status": m.status.value,
+                    "user_id": m.user_id,
+                }
+                for m in memories
+            ],
+            "contact_attempts": attempts,
+            "budget": self._budget.snapshot().to_dict(),
+        }
+
+    async def _safe(self, func, **kwargs) -> Any:
+        try:
+            return await func(**kwargs)
+        except Exception:  # noqa: BLE001 - 调试快照失败不致命
+            return []
 
     async def _safe_count(self, func) -> Any:
         try:

@@ -12,13 +12,27 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from ..config import MemoryConfig
-from ..thought.similarity import normalize, similarity
+from ..thought.similarity import normalize
+from .conflict import looks_conflicting
 from .models import Memory, MemoryType, SOURCE_TYPES, utcnow
 from .store import MemoryStore
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
-_NEGATIONS = ("不", "没", "别", "非", "未必", "并不", "不太", "不是")
+# 任务书 4.2.6：未经证实的负面归因标记。用户沉默 ≠ 讨厌自己。
+_NEGATIVE_ATTRIBUTION_MARKERS = (
+    "讨厌我",
+    "不喜欢我",
+    "烦我",
+    "嫌弃我",
+    "不想理我",
+    "躲着我",
+    "厌恶我",
+)
+
+
+def _has_negative_attribution(text: str) -> bool:
+    return any(marker in (text or "") for marker in _NEGATIVE_ATTRIBUTION_MARKERS)
 
 
 class MemoryValidationError(ValueError):
@@ -58,17 +72,6 @@ def text_keywords(text: str, limit: int = 8) -> tuple[str, ...]:
         if len(seen) >= limit:
             break
     return tuple(seen)
-
-
-def _has_negation(text: str) -> bool:
-    return any(marker in (text or "") for marker in _NEGATIONS)
-
-
-def looks_conflicting(a: str, b: str, threshold: float = 0.3) -> bool:
-    """主题相似但肯定/否定倾向相反，算冲突而不是重复。"""
-    if similarity(a, b) < threshold:
-        return False
-    return _has_negation(a) != _has_negation(b)
 
 
 def _clamp(value: Any, default: float = 0.5) -> float:
@@ -140,6 +143,12 @@ class MemoryValidator:
             reason = "来自思考的断言降级为 INFERENCE"
         if memory_type is MemoryType.INFERENCE and candidate.confidence > 0.85:
             candidate = replace(candidate, confidence=0.85)
+        # 任务书 4.2.6：不把"用户没回复"推测成"用户讨厌我"。
+        if memory_type is MemoryType.INFERENCE and source_type != "USER_MESSAGE":
+            if _has_negative_attribution(candidate.content):
+                return MemoryProposal(
+                    "DO_NOT_SAVE", candidate, "负面归因缺乏证据，不保存推测"
+                )
         if len(normalize(candidate.content)) < 4:
             return MemoryProposal("DO_NOT_SAVE", candidate, "内容太短，不值得记住")
         if candidate.confidence < 0.35:

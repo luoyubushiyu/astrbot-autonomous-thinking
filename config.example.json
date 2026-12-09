@@ -84,7 +84,9 @@
     "max_followups_per_thought": 3,
     "continue_think_minutes": 3.0,
     "thinking_text_max_chars": 8000,
-    "history_keep_turns": 6
+    "history_keep_turns": 6,
+    "max_consecutive_thinks": 4,
+    "repeat_insight_threshold": 0.9
   },
   "memory": {
     "enabled": true,
@@ -109,7 +111,13 @@
     "reactivate_threshold": 0.45,
     "reactivate_min_value": 0.05,
     "max_reactivations": 2,
-    "reactivation_cooldown_seconds": 3600.0
+    "reactivation_cooldown_seconds": 3600.0,
+    "merge_min_similarity": 0.95,
+    "short_term_ttl_days": 7.0,
+    "long_term_ttl_days": 365.0,
+    "temporary_ttl_days": 3.0,
+    "unconfirmed_ttl_days": 14.0,
+    "quality_every_ticks": 60
   },
   "topic": {
     "enabled": true,
@@ -162,7 +170,9 @@
     "anomaly_block_threshold": 5,
     "anomaly_window_minutes": 60,
     "silent_after_consecutive": 3,
-    "silent_minutes": 720.0
+    "silent_minutes": 720.0,
+    "min_contact_urgency": 0.3,
+    "backoff_per_unanswered_seconds": 3600.0
   },
   "emotion": {
     "enabled": true,

@@ -17,6 +17,7 @@ from ..core.timewindow import in_window as _shared_in_window
 from ..database.database import Database
 from ..thought.models import Thought
 from ..thought.similarity import similarity
+from .semantic import SemanticDeduper
 
 
 def utcnow() -> datetime:
@@ -46,10 +47,12 @@ class ContactManager:
         config: ContactConfig,
         *,
         clock=utcnow,
+        deduper: SemanticDeduper | None = None,
     ) -> None:
         self._db = db
         self._config = config
         self._clock = clock
+        self._deduper = deduper or SemanticDeduper()
 
     # ------------------------------------------------------------------ 判断
     async def evaluate(
@@ -71,6 +74,11 @@ class ContactManager:
         if any(_in_window(spec, moment) for spec in cfg.night_hours):
             return ContactDecision.deny("NIGHT_TIME", "现在是夜间模式")
 
+        # 任务书 4.1：内容价值不足就不主动打扰，允许决定不联系。
+        urgency = max(thought.importance, thought.curiosity)
+        if urgency < cfg.min_contact_urgency:
+            return ContactDecision.deny("LOW_URGENCY", "内容价值不足，不值得主动打扰")
+
         denied = await self._recent_denials(conversation_id, moment)
         if len(denied) >= cfg.anomaly_block_threshold:
             return ContactDecision.deny(
@@ -91,10 +99,18 @@ class ContactManager:
         if sum(1 for row in sent if _dt(row.get("created_at")) >= day_ago) >= cfg.daily_limit:
             return ContactDecision.deny("DAILY_LIMIT", "一天内联系次数已达上限")
 
+        # 任务书 4.2：连续未回复越多，间隔拉得越长（渐进降频）。
+        # 只在配置了基础间隔时才叠加退避，minimum=0 表示不设间隔（测试/关停场景）。
+        effective_interval = cfg.minimum_interval_seconds
+        if effective_interval > 0:
+            effective_interval += len(unanswered) * cfg.backoff_per_unanswered_seconds
         if sent:
             last = _dt(sent[0].get("created_at"))
-            if (moment - last).total_seconds() < cfg.minimum_interval_seconds:
-                return ContactDecision.deny("MIN_INTERVAL", "距上次联系时间太短")
+            if (moment - last).total_seconds() < effective_interval:
+                return ContactDecision.deny(
+                    "MIN_INTERVAL",
+                    f"距上次联系太短（未回复 {len(unanswered)} 条，间隔已拉长）",
+                )
 
         attempts = await self._recent_attempts(conversation_id, limit=20)
         if attempts:
@@ -102,9 +118,15 @@ class ContactManager:
             if (moment - last_any).total_seconds() < cfg.cooldown_seconds:
                 return ContactDecision.deny("COOLDOWN", "冷却中")
 
+        recent_contents = [
+            str(row.get("content") or "") for row in sent[: cfg.duplicate_window]
+        ]
         for row in sent[: cfg.duplicate_window]:
             if similarity(message, str(row.get("content") or "")) >= cfg.duplicate_threshold:
                 return ContactDecision.deny("DUPLICATE_MESSAGE", "最近说过几乎一样的话")
+        # 任务书 4.3：语义近似去重（启发式 + 可选 LLM 二次确认）。
+        if await self._deduper.is_duplicate(recent_contents, message):
+            return ContactDecision.deny("DUPLICATE_MESSAGE", "最近说过意思相近的话")
 
         if topic:
             repeated = await self._recent_topic_attempts(conversation_id, topic, moment)
@@ -117,7 +139,6 @@ class ContactManager:
         if len(thought_attempts) >= cfg.max_attempts_per_thought:
             return ContactDecision.deny("THOUGHT_REPEAT", "同一条想法反复联系过太多次")
 
-        urgency = max(thought.importance, thought.curiosity)
         return ContactDecision.allow("满足主动联系条件", urgency=urgency)
 
     # ------------------------------------------------------------------ 记录

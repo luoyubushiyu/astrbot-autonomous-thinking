@@ -131,6 +131,10 @@ class ThoughtConfig:
     continue_think_minutes: float = 3.0
     thinking_text_max_chars: int = 8000
     history_keep_turns: int = 6
+    # 任务书 2.6：内循环终止。连续 CONTINUE 超过这个次数就强制 WAIT。
+    max_consecutive_thinks: int = 4
+    # 任务书 2.6：新 insight 与上轮结论的相似度达到该阈值判为"重复结论"。
+    repeat_insight_threshold: float = 0.9
 
 
 @dataclass(slots=True)
@@ -168,6 +172,16 @@ class MemoryConfig:
     reactivate_min_value: float = 0.05
     max_reactivations: int = 2
     reactivation_cooldown_seconds: float = 3600.0
+    # 任务书 2.3：合并前语义判断，相似度低于该阈值时宁可不合并、
+    # 保留两条原始记忆；只有极其接近才合并。
+    merge_min_similarity: float = 0.95
+    # 任务书 2.2：按时间有效性分类给默认有效期（天）。STABLE_FACT 不自动过期（0）。
+    short_term_ttl_days: float = 7.0
+    long_term_ttl_days: float = 365.0
+    temporary_ttl_days: float = 3.0
+    unconfirmed_ttl_days: float = 14.0
+    # 任务书 2.4：定期质量评估节拍（tick 数），0 表示关闭。
+    quality_every_ticks: int = 60
 
 
 @dataclass(slots=True)
@@ -194,6 +208,10 @@ class ContactConfig:
     # 连续没回复到这个数，就自动进入 SILENT（只停联系，不停思考）
     silent_after_consecutive: int = 3
     silent_minutes: float = 720.0
+    # 任务书 4.1：联系价值下限，urgency 低于此值不值得主动打扰，允许不联系。
+    min_contact_urgency: float = 0.3
+    # 任务书 4.2：每条未回复额外拉长间隔（秒），实现渐进降频而非硬切断。
+    backoff_per_unanswered_seconds: float = 3600.0
 
 
 @dataclass(slots=True)
@@ -500,8 +518,18 @@ def _resolve_paths(config: AppConfig, base_dir: Path) -> AppConfig:
 
 
 def default_config_path() -> Path:
-    """默认配置文件位置（项目根目录下的 config.json）。"""
-    return Path(__file__).resolve().parent / "config.json"
+    """默认配置文件位置。
+
+    优先取项目根目录的 ``config.json``（本包位于项目根的 ``autonomous_agent/``
+    子目录内，根配置文件在上一级）；找不到时回退到包内路径，兼容把包单独
+    拎出去跑的部署方式。
+    """
+    package_dir = Path(__file__).resolve().parent
+    package_config = package_dir / "config.json"
+    root_config = package_dir.parent / "config.json"
+    if root_config.exists():
+        return root_config
+    return package_config
 
 
 # 常用厂商只差 base_url 与默认模型，配置里写个名字就够了。
@@ -593,8 +621,10 @@ def _validate(config: AppConfig) -> None:
             raise ConfigError("llm.base_url 不能为空")
         if not config.llm.model.strip():
             raise ConfigError("llm.model 不能为空")
-    if config.qq.adapter not in ("mock",):
-        raise ConfigError(f"qq.adapter 第一阶段只支持 mock，收到 {config.qq.adapter!r}")
+    if config.qq.adapter not in ("mock", "astrbot"):
+        raise ConfigError(
+            f"qq.adapter 只支持 mock / astrbot，收到 {config.qq.adapter!r}"
+        )
     if config.qq.poll_interval_seconds <= 0:
         raise ConfigError("qq.poll_interval_seconds 必须大于 0")
     if config.database.event_retention_days < 0:
@@ -674,6 +704,10 @@ def _validate(config: AppConfig) -> None:
         raise ConfigError("thought.thinking_text_max_chars 不能小于 1000")
     if thought.history_keep_turns <= 0:
         raise ConfigError("thought.history_keep_turns 必须大于 0")
+    if thought.max_consecutive_thinks < 1:
+        raise ConfigError("thought.max_consecutive_thinks 必须大于 0")
+    if not 0.0 <= thought.repeat_insight_threshold <= 1.0:
+        raise ConfigError("thought.repeat_insight_threshold 必须落在 [0, 1]")
 
     memory = config.memory
     if not 0.0 <= memory.duplicate_threshold <= 1.0:
@@ -716,6 +750,18 @@ def _validate(config: AppConfig) -> None:
         raise ConfigError("memory.reactivation_cooldown_seconds 不能为负")
     if memory.consolidate_every_ticks < 0:
         raise ConfigError("memory.consolidate_every_ticks 不能为负")
+    if not 0.0 <= memory.merge_min_similarity <= 1.0:
+        raise ConfigError("memory.merge_min_similarity 必须落在 [0, 1]")
+    for name in (
+        "short_term_ttl_days",
+        "long_term_ttl_days",
+        "temporary_ttl_days",
+        "unconfirmed_ttl_days",
+    ):
+        if getattr(memory, name) < 0:
+            raise ConfigError(f"memory.{name} 不能为负")
+    if memory.quality_every_ticks < 0:
+        raise ConfigError("memory.quality_every_ticks 不能为负")
 
     contact = config.contact
     for name in ("hourly_limit", "daily_limit", "max_attempts_per_thought"):
@@ -748,6 +794,10 @@ def _validate(config: AppConfig) -> None:
         raise ConfigError("contact.silent_after_consecutive 必须大于 0")
     if contact.silent_minutes <= 0:
         raise ConfigError("contact.silent_minutes 必须大于 0")
+    if not 0.0 <= contact.min_contact_urgency <= 1.0:
+        raise ConfigError("contact.min_contact_urgency 必须落在 [0, 1]")
+    if contact.backoff_per_unanswered_seconds < 0:
+        raise ConfigError("contact.backoff_per_unanswered_seconds 不能为负")
     for window in contact.night_hours:
         parse_quiet_window(window, label="contact.night_hours")
 

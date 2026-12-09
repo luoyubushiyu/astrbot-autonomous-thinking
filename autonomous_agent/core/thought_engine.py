@@ -50,6 +50,7 @@ from ..memory.validator import (
 from ..contact.manager import ContactDecision, ContactManager
 from ..database.database import MessageRepository
 from ..thought.forgetting import ForgetResult, sweep_forgetting
+from ..thought.progress import apply_assessment, assess_progress
 from ..thought.models import (
     Disposition,
     NewQuestion,
@@ -159,6 +160,7 @@ class ThoughtEngine:
         conversation_id: str,
         user_id: str,
         content: str,
+        message_id: str | None = None,
         now: datetime | None = None,
     ) -> Thought | None:
         """用户消息进来：记记忆、补话题、必要时生成一条 Thought、尝试唤醒抽屉。"""
@@ -173,10 +175,15 @@ class ThoughtEngine:
                 confidence=0.8,
                 source=f"user:{user_id}",
                 source_type="USER_MESSAGE",
-                source_id=user_id,
+                source_id=message_id or user_id,
                 importance=0.4,
                 keywords=_keywords(content),
                 now=moment,
+                # 任务书 2.1：用户原话落库要带可追溯引用与"用户明确陈述"标记。
+                original_text=content,
+                is_user_stated=True,
+                is_inference=False,
+                user_id=user_id,
             )
         )
         if self._config.memory.enabled:
@@ -208,6 +215,12 @@ class ThoughtEngine:
             importance=0.5,
             curiosity=0.5,
             now=moment,
+        ).with_changes(
+            metadata={
+                "origin_message_id": message_id or "",
+                "origin_text": content.strip(),
+                "origin_user_id": user_id,
+            }
         )
         construction = await self._create(thought)
         return construction[0] if construction else None
@@ -222,6 +235,10 @@ class ThoughtEngine:
         silent: bool = False,
     ) -> ThinkResult:
         moment = now or self._clock()
+        # 任务书 3.2：情绪随时间自然恢复（运行期持续衰减回 baseline），
+        # 而不是只在启动恢复时衰减一次。
+        if self._config.emotion.enabled:
+            self._emotion = self._emotion_model.decay(self._emotion, now=moment)
         if not self._cfg.enabled:
             return ThinkResult("nothing", skipped_reason="thought_disabled")
         if self._budget is not None and not self._budget.allow():
@@ -333,8 +350,8 @@ class ThoughtEngine:
             return None
         ranked = rank_thoughts(candidates, moment, config=self._cfg)
         top = ranked[0]
-        # 分数太低就别硬想，留给维护/遗忘。
-        if len(ranked) > 1 and top.importance < 0.05 and top.curiosity < 0.05:
+        # 分数太低就别硬想，留给维护/遗忘（单条候选同样生效）。
+        if top.importance < 0.05 and top.curiosity < 0.05:
             return None
         return top
 
@@ -357,9 +374,11 @@ class ThoughtEngine:
         conversation_id: str | None,
         state: ThinkingState,
     ) -> LLMRequest:
+        user_id = str(thought.metadata.get("origin_user_id") or "")
         memories = await self._memories.search(
             f"{thought.title}\n{thought.content}",
             limit=self._cfg.memory_limit,
+            user_id=user_id or None,
         )
         topics = [await self._topics.get(name) for name in thought.related_topics]
         topics = [topic for topic in topics if topic is not None]
@@ -395,6 +414,21 @@ class ThoughtEngine:
         *,
         silent: bool = False,
     ) -> ThinkResult:
+        # 任务书 2.5/2.6：程序侧后验评估，内循环/无进展时强制 WAIT。
+        assessment = assess_progress(state, outcome, self._cfg)
+        if assessment.forced:
+            await self._metric(
+                "thought.progress_forced",
+                1.0,
+                {
+                    "thought_id": thought.id,
+                    "from": outcome.disposition.value,
+                    "reason": assessment.reason,
+                },
+            )
+            logger.info("Thought %s 进度评估拦截: %s", thought.id, assessment.reason)
+        outcome = apply_assessment(outcome, assessment)
+
         next_check: datetime | None = None
         if outcome.next_check_minutes:
             next_check = moment + timedelta(minutes=outcome.next_check_minutes)
@@ -414,7 +448,12 @@ class ThoughtEngine:
             "next_check_at": next_check,
             "next_action": "THINK_AGAIN" if follow_up else outcome.disposition.value,
             "confidence": outcome.confidence,
-            "metadata": {**dict(thought.metadata), "thinking": new_state.to_dict()},
+            "metadata": {
+                **dict(thought.metadata),
+                "thinking": new_state.to_dict(),
+                "progress_assessment": assessment.diagnosed(),
+                "forced_reason": assessment.reason,
+            },
         }
         try:
             updated = await self._repo.transition(
@@ -530,15 +569,19 @@ class ThoughtEngine:
         uncertainty = _dedupe(
             [*state.uncertainty, *([outcome.uncertainty] if outcome.uncertainty else [])]
         )[-5:]
-        questions = [item.title for item in outcome.new_questions] or state.new_questions
+        # 任务书 2.7：新问题追加累积，不覆盖历史未解决问题。
+        questions = _dedupe(
+            [*state.new_questions, *[item.title for item in outcome.new_questions]]
+        )[-5:]
         continuing = outcome.disposition is Disposition.CONTINUE
         resolved = outcome.disposition is Disposition.RESOLVED
+        consecutive = state.consecutive_continues + 1 if continuing else 0
         return ThinkingState(
             known=known,
             current_thinking=outcome.insight,
             insight=outcome.insight,
             uncertainty=uncertainty,
-            new_questions=questions[-5:],
+            new_questions=questions,
             related=list(state.related),
             next_step=outcome.next_step
             or ("继续思考" if continuing else outcome.disposition.value),
@@ -551,6 +594,7 @@ class ThoughtEngine:
             last_decision=outcome.disposition.value,
             turns=state.turns + 1,
             history=history,
+            consecutive_continues=consecutive,
         )
 
     async def _depth(self, thought: Thought) -> int:
@@ -648,7 +692,13 @@ class ThoughtEngine:
         raw: tuple[Any, ...],
         moment: datetime,
     ) -> Thought:
-        """把 LLM 的 SAVE_MEMORY 意图交付 Memory Validator 裁决。"""
+        """把 LLM 的 SAVE_MEMORY 意图交付 Memory Validator 裁决。
+
+        任务书 2.1：区分"用户明确陈述"与"AI 自主推测"。候选的来源跟随
+        Thought 的来源：用户消息直接长出的 Thought，其提取内容若与用户原话
+        足够接近，记为 USER_MESSAGE / is_user_stated；否则一律 THOUGHT /
+        is_inference，且由 Validator 继续把 THOUGHT 来源的 FACT 降为推测。
+        """
         if not self._config.memory.enabled:
             return thought
         try:
@@ -658,12 +708,13 @@ class ThoughtEngine:
             await self._metric("memory.invalid_candidate", 1.0, {"thought_id": thought.id})
             return thought
         for candidate in candidates:
+            provenance = self._candidate_provenance(thought, candidate)
             try:
                 proposal: MemoryProposal = await self._memory_validator.evaluate(
                     candidate,
                     self._memories,
-                    source_type="THOUGHT",
-                    source_id=thought.id,
+                    source_type=provenance["source_type"],
+                    source_id=provenance["source_id"],
                     now=moment,
                 )
             except Exception as exc:  # noqa: BLE001 - 单条失败不影响思考
@@ -678,16 +729,15 @@ class ThoughtEngine:
                 continue
             try:
                 if proposal.action == "UPDATE" and proposal.target is not None:
-                    memory = await self._merge_memory(proposal, moment)
+                    memory = await self._merge_memory(proposal, moment, provenance)
                 elif proposal.action == "CONFLICT" and proposal.target is not None:
-                    await self._memories.mark_conflict(proposal.target)
-                    memory = await self._create_memory(proposal, thought, moment)
-                    if memory is not None:
-                        await self._memories.add_relation(
-                            memory.id, proposal.target.id, "CONTRADICTS"
-                        )
+                    memory = await self._handle_conflict(
+                        proposal, thought, moment, provenance
+                    )
                 else:
-                    memory = await self._create_memory(proposal, thought, moment)
+                    memory = await self._create_memory(
+                        proposal, thought, moment, provenance
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("落地记忆候选失败: %s", exc)
                 continue
@@ -695,8 +745,86 @@ class ThoughtEngine:
                 thought = await self._link_memory(thought, memory, moment)
         return thought
 
+    def _candidate_provenance(
+        self, thought: Thought, candidate: Any
+    ) -> dict[str, Any]:
+        """决定一条记忆候选的来源：用户明确陈述还是 AI 推测。
+
+        只有候选内容与用户原话几乎一致、且不是 INFERENCE 类型，才算"用户
+        明确陈述"（USER_MESSAGE / is_user_stated）；其余一律 THOUGHT /
+        is_inference，交给 Validator 继续把 THOUGHT 来源的 FACT 降为推测。
+        """
+        origin_message_id = str(thought.metadata.get("origin_message_id") or "")
+        origin_user_id = str(thought.metadata.get("origin_user_id") or "")
+        original_text = str(
+            thought.metadata.get("origin_text") or thought.content or ""
+        )
+        verbatim = (
+            bool(original_text)
+            and candidate.type is not MemoryType.INFERENCE
+            and similarity(candidate.content, original_text) >= 0.7
+        )
+        if verbatim and (thought.source == "USER_MESSAGE" or origin_message_id):
+            return {
+                "source_type": "USER_MESSAGE",
+                "source_id": origin_message_id or thought.id,
+                "is_user_stated": True,
+                "is_inference": False,
+                "original_text": original_text,
+                "user_id": origin_user_id,
+            }
+        return {
+            "source_type": "THOUGHT",
+            "source_id": thought.id,
+            "is_user_stated": False,
+            "is_inference": True,
+            "original_text": "",
+            "user_id": origin_user_id,
+        }
+
+    async def _handle_conflict(
+        self,
+        proposal: MemoryProposal,
+        thought: Thought,
+        moment: datetime,
+        provenance: dict[str, Any],
+    ) -> Memory | None:
+        """冲突处理（任务书 2.1d/e/f）：不覆盖、保留双方、用户纠正优先。"""
+        target = proposal.target
+        if target is None:
+            return None
+        # 用户明确陈述与已有推测冲突：以用户版本为准，旧推测降级为被替代。
+        if provenance["is_user_stated"] and target.is_inference:
+            memory = await self._create_memory(proposal, thought, moment, provenance)
+            if memory is None:
+                return None
+            await self._memories.mark_conflict(target)
+            await self._memories.add_relation(memory.id, target.id, "CONTRADICTS")
+            await self._memories.record_conflict(target.id, memory.id, now=moment)
+            await self._memories.resolve_conflict(
+                target.id,
+                memory.id,
+                resolved_by="user",
+                resolution="用户主动纠正",
+                keep_id=memory.id,
+                now=moment,
+            )
+            await self._metric("memory.user_corrected", 1.0, {"memory_id": memory.id})
+            return memory
+        # 一般冲突：双方都保留，互标冲突，不做内容覆盖。
+        await self._memories.mark_conflict(target)
+        memory = await self._create_memory(proposal, thought, moment, provenance)
+        if memory is not None:
+            await self._memories.add_relation(memory.id, target.id, "CONTRADICTS")
+            await self._memories.record_conflict(target.id, memory.id, now=moment)
+        return memory
+
     async def _create_memory(
-        self, proposal: MemoryProposal, thought: Thought, moment: datetime
+        self,
+        proposal: MemoryProposal,
+        thought: Thought,
+        moment: datetime,
+        provenance: dict[str, Any],
     ) -> Memory | None:
         candidate = proposal.candidate
         memory = Memory.create(
@@ -705,11 +833,19 @@ class ThoughtEngine:
             confidence=candidate.confidence,
             importance=candidate.importance,
             relevance=candidate.relevance if candidate.relevance is not None else 0.5,
-            source=f"thought:{thought.id}",
-            source_type="THOUGHT",
-            source_id=thought.id,
+            source=(
+                f"user:{provenance['source_id']}"
+                if provenance["source_type"] == "USER_MESSAGE"
+                else f"thought:{thought.id}"
+            ),
+            source_type=provenance["source_type"],
+            source_id=provenance["source_id"],
             keywords=candidate.keywords,
             now=moment,
+            original_text=provenance["original_text"],
+            is_user_stated=provenance["is_user_stated"],
+            is_inference=provenance["is_inference"],
+            user_id=provenance.get("user_id", ""),
         )
         saved = await self._remember(memory)
         if saved is None:
@@ -718,7 +854,10 @@ class ThoughtEngine:
         return saved
 
     async def _merge_memory(
-        self, proposal: MemoryProposal, moment: datetime
+        self,
+        proposal: MemoryProposal,
+        moment: datetime,
+        provenance: dict[str, Any],
     ) -> Memory | None:
         target = proposal.target
         if target is None:
@@ -736,6 +875,10 @@ class ThoughtEngine:
                 **dict(target.metadata),
                 "merged_count": int(target.metadata.get("merged_count", 0)) + 1,
             },
+        )
+        await self._memories.record_history(
+            target, merged, action="UPDATE",
+            reason="高度重复，合并置信度与关键词",
         )
         await self._memories.save(merged)
         await self._metric("memory.updated", 1.0, {"memory_id": merged.id})
@@ -829,20 +972,58 @@ class ThoughtEngine:
 
     async def _maintain_memories(self, moment: datetime) -> None:
         cfg = self._config.memory
-        if not cfg.enabled or cfg.consolidate_every_ticks <= 0:
+        if not cfg.enabled:
             return
         self._memory_ticks += 1
-        if self._memory_ticks % cfg.consolidate_every_ticks != 0:
-            return
-        try:
-            swept = await self._memories.sweep(now=moment)
-            if swept:
-                await self._metric("memory.swept", float(len(swept)))
-            merged = await self._memories.consolidate(now=moment)
-            if merged:
-                await self._metric("memory.consolidated", float(len(merged)))
-        except Exception as exc:  # noqa: BLE001 - 维护失败不影响思考
-            logger.warning("记忆维护失败: %s", exc)
+
+        # 价值衰减 + 保守合并（原有节拍）
+        if (
+            cfg.consolidate_every_ticks > 0
+            and self._memory_ticks % cfg.consolidate_every_ticks == 0
+        ):
+            try:
+                swept = await self._memories.sweep(now=moment)
+                if swept:
+                    await self._metric("memory.swept", float(len(swept)))
+                merged = await self._memories.consolidate(now=moment)
+                if merged:
+                    await self._metric("memory.consolidated", float(len(merged)))
+            except Exception as exc:  # noqa: BLE001 - 维护失败不影响思考
+                logger.warning("记忆维护失败: %s", exc)
+
+        # 时间过期 + 质量体检（任务书 2.2 / 2.4，只降级不删除）
+        if (
+            cfg.quality_every_ticks > 0
+            and self._memory_ticks % cfg.quality_every_ticks == 0
+        ):
+            try:
+                expired = await self._memories.expire_overdue(now=moment)
+                if expired:
+                    await self._metric(
+                        "memory.expired_by_time", float(len(expired))
+                    )
+                report = await self._memories.assess_quality(now=moment)
+                await self._metric(
+                    "memory.quality_assessed",
+                    1.0,
+                    {
+                        "duplicates": len(report["duplicates"]),
+                        "conflicts": len(report["conflicts"]),
+                        "expired": len(report["expired"]),
+                        "unknown_source": len(report["unknown_source"]),
+                        "stale": len(report["stale"]),
+                    },
+                )
+                logger.info(
+                    "记忆质量体检：重复 %d / 矛盾 %d / 过期 %d / 来源不明 %d / 无价值 %d",
+                    len(report["duplicates"]),
+                    len(report["conflicts"]),
+                    len(report["expired"]),
+                    len(report["unknown_source"]),
+                    len(report["stale"]),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("记忆质量体检失败: %s", exc)
 
     async def _fail(
         self,

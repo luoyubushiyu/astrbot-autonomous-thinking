@@ -1,0 +1,4 @@
+name: autonomous_thinking
+desc: QQ Bot 自主思考系统（Thought/Memory/Emotion/Contact/BehaviorGuard 闭环，接入真实 AstrBot 消息事件）
+author: luoyubushiyu
+version: 2.0.0
